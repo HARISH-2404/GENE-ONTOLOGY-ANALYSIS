@@ -1,0 +1,192 @@
+"""
+FULL PIPELINE:
+Bulk RNA-seq DEA
++ Volcano plot
++ Significant gene extraction
++ GO enrichment (GOATOOLS)
++ GSEA (rank-based)
++ ORA (Enrichr)
+
+INPUT:
+ counts.csv
+ metadata.csv
+ gene2go.txt
+ go-basic.obo
+
+OUTPUT:
+ DEA_results.csv
+ volcano_plot.png
+ sig_genes.txt
+ GO_results.csv
+ GSEA_results.csv
+ ORA_results.csv
+"""
+
+import pandas as pd
+import numpy as np
+from scipy import stats
+from statsmodels.stats.multitest import multipletests
+import matplotlib.pyplot as plt
+import gseapy as gp
+
+from goatools.obo_parser import GODag
+from goatools.go_enrichment import GOEnrichmentStudy
+
+
+# ======================================================
+# LOAD COUNTS + METADATA
+# ======================================================
+
+counts = pd.read_csv("counts.csv", index_col=0)
+meta = pd.read_csv("metadata.csv")
+
+samples = meta["sample"].tolist()
+counts = counts[samples]
+
+conditions = meta.set_index("sample").loc[samples]["condition"]
+
+
+# ======================================================
+# FILTER LOW-COUNT GENES
+# ======================================================
+
+counts = counts[counts.sum(axis=1) >= 10]
+
+
+# ======================================================
+# CPM NORMALIZATION + LOG2
+# ======================================================
+
+libsize = counts.sum(axis=0)
+cpm = counts.div(libsize, axis=1) * 1e6
+logcpm = np.log2(cpm + 1)
+
+
+# ======================================================
+# DIFFERENTIAL EXPRESSION
+# ======================================================
+
+groups = conditions.unique()
+g1 = logcpm.loc[:, conditions == groups[0]]
+g2 = logcpm.loc[:, conditions == groups[1]]
+
+pvals, logfc = [], []
+
+for gene in logcpm.index:
+    t, p = stats.ttest_ind(g1.loc[gene], g2.loc[gene], equal_var=False)
+    pvals.append(p)
+    logfc.append(g2.loc[gene].mean() - g1.loc[gene].mean())
+
+fdr = multipletests(pvals, method="fdr_bh")[1]
+
+dea = pd.DataFrame({
+    "gene": logcpm.index,
+    "log2FC": logfc,
+    "pvalue": pvals,
+    "FDR": fdr
+})
+
+dea["-log10p"] = -np.log10(dea["pvalue"])
+dea.to_csv("DEA_results.csv", index=False)
+
+
+# ======================================================
+# VOLCANO PLOT
+# ======================================================
+
+sig = (dea["FDR"] < 0.05) & (abs(dea["log2FC"]) > 1)
+
+plt.figure(figsize=(8,7))
+plt.scatter(dea["log2FC"], dea["-log10p"], alpha=0.5)
+plt.scatter(dea.loc[sig,"log2FC"], dea.loc[sig,"-log10p"])
+plt.axvline(1, ls="--")
+plt.axvline(-1, ls="--")
+plt.axhline(-np.log10(0.05), ls="--")
+plt.xlabel("log2FC")
+plt.ylabel("-log10(p)")
+plt.title("Volcano Plot")
+plt.tight_layout()
+plt.savefig("volcano_plot.png", dpi=300)
+plt.close()
+
+
+# ======================================================
+# SAVE SIGNIFICANT GENES
+# ======================================================
+
+sig_genes = dea.loc[sig,"gene"]
+sig_genes.to_csv("sig_genes.txt", index=False, header=False)
+
+
+# ======================================================
+# ---------------- GO ENRICHMENT ----------------------
+# ======================================================
+
+gene2go = pd.read_csv(
+    "gene2go.txt",
+    sep="\t",
+    header=None,
+    names=["gene","go"]
+)
+
+gene2gos = gene2go.groupby("gene")["go"].apply(set).to_dict()
+background = list(gene2gos.keys())
+
+obodag = GODag("go-basic.obo")
+
+goea = GOEnrichmentStudy(
+    background,
+    gene2gos,
+    obodag,
+    methods=["fdr_bh"]
+)
+
+go_results = goea.run_study(sig_genes)
+
+go_df = pd.DataFrame([{
+    "GO": r.GO,
+    "name": r.name,
+    "namespace": r.NS,
+    "p_uncorrected": r.p_uncorrected,
+    "FDR": r.p_fdr_bh,
+    "study_count": r.study_count
+} for r in go_results]).sort_values("FDR")
+
+go_df.to_csv("GO_results.csv", index=False)
+
+
+# ======================================================
+# ------------------- GSEA -----------------------------
+# ======================================================
+
+ranked = dea[["gene","log2FC"]].sort_values(
+    by="log2FC",
+    ascending=False
+)
+
+gsea = gp.prerank(
+    rnk=ranked,
+    gene_sets="GO_Biological_Process_2023",
+    permutation_num=1000,
+    outdir="gsea_out",
+    seed=1
+)
+
+gsea.res2d.to_csv("GSEA_results.csv")
+
+
+# ======================================================
+# ------------------- ORA ------------------------------
+# ======================================================
+
+ora = gp.enrichr(
+    gene_list=list(sig_genes),
+    gene_sets="GO_Biological_Process_2023",
+    outdir="ora_out"
+)
+
+ora.results.to_csv("ORA_results.csv", index=False)
+
+
+print("\nPIPELINE COMPLETE ✅")
+print("DEA + Volcano + GO + GSEA + ORA results generated.")
